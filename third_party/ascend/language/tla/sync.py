@@ -28,11 +28,11 @@ synchronization and buffer rotation. SIMD memory barriers are managed separately
 
 import enum
 
-from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int64
+from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int1, int32, int64
 
 __all__ = [
     "barrier", "set_flag", "wait_flag", "sync_all", "block_set_flag", "block_wait_flag", "mutex_lock", "mutex_unlock",
-    "sub_block_id", "MODE", "PIPE"
+    "sub_block_id", "pbarrier_arrive", "pbarrier_wait", "pbarrier_try_wait", "PBARRIER_STRIDE", "MODE", "PIPE"
 ]
 
 # Hardware ID bounds. The C++ builder further narrows the INTRA upper bound
@@ -290,3 +290,111 @@ def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
 def sub_block_id(_semantic=None):
     """Index of the current AIV sub-block within its associated Cube block."""
     return tensor(_semantic.builder.create_tla_get_sub_block_idx(), int64)
+
+# A pbarrier occupies one full 64-byte cache line, i.e. 16 i32 counters of
+# spacing. Host code sizing the buffer must use this: PBARRIER_STRIDE * 4
+# bytes per barrier.
+PBARRIER_STRIDE = 16
+
+
+def _pbarrier_index(value, semantic):
+    """Barrier index: a compile-time int, or a runtime integer scalar."""
+    value = _unwrap_if_constexpr(value)
+    if isinstance(value, tensor):
+        if value.type.is_block() or not value.dtype.is_int() or value.dtype.is_bool():
+            raise TypeError("pbarrier index must be an integer scalar (not bool)")
+        return value.handle
+    if type(value) is not int:
+        raise TypeError("pbarrier index must be a compile-time int or an integer scalar")
+    return value
+
+
+def _pbarrier_threshold(value, semantic):
+    """Threshold: a compile-time int folds to an immediate, a scalar stays i32."""
+    value = _unwrap_if_constexpr(value)
+    if isinstance(value, tensor):
+        if value.type.is_block() or not value.dtype.is_int() or value.dtype.is_bool():
+            raise TypeError("pbarrier threshold must be an integer scalar (not bool)")
+        return semantic.cast(value, int32).handle
+    if type(value) is not int:
+        raise TypeError("pbarrier threshold must be a compile-time int or an integer scalar")
+    if value <= 0:
+        raise ValueError("pbarrier threshold must be positive; zero would release every waiter immediately")
+    return value
+
+
+@builtin
+def pbarrier_arrive(barriers, index, _semantic=None):
+    """Signal arrival at a counting barrier in Global Memory.
+
+    Atomically increments one counter. Unlike :func:`block_set_flag`, which
+    rides the hardware event counters and therefore requires the producing and
+    consuming core types to differ, a pbarrier synchronizes an arbitrary subset
+    of cores with an arbitrary other subset, including when both subsets are
+    the same core type.
+
+    The release edge is emitted by the operation: everything this core wrote
+    before arriving is visible to any core that observes the increment. Do not
+    rely on the surrounding code for it -- nothing in the backend IR
+    represents a cross-core release edge, so no pass is obliged to preserve
+    one.
+
+    :param barriers: Base of the counter array, a 1-D i32 pointer in Global
+        Memory. Must be zero-initialized by the host before launch; a counter
+        starting nonzero releases its waiters early.
+    :param index: Barrier to signal, a constant or a runtime scalar integer.
+    :return: ``None``. The old counter value is deliberately not returned: an
+        atomic whose result is used is lowered through a lock-protected
+        critical section.
+    :rtype: None
+    """
+    _semantic.builder.create_tla_pbarrier_arrive(barriers.handle, _pbarrier_index(index, _semantic))
+
+
+@builtin
+def pbarrier_wait(barriers, index, threshold, _semantic=None):
+    """Block until a counting barrier reaches ``threshold`` arrivals.
+
+    The comparison is ``>=``, and the counter is never reset. To reuse one
+    barrier across loop iterations, raise the threshold instead of resetting:
+    at iteration ``k``, wait for ``(k + 1) * N``. That keeps a single barrier
+    for the whole loop, removes the question of who resets it, and lets
+    iterations overlap, since the counter only grows.
+
+    :param barriers: Base of the counter array, as for :func:`pbarrier_arrive`.
+    :param index: Barrier to wait on, a constant or a runtime scalar integer.
+    :param threshold: Expected arrivals. A compile-time ``int`` folds to an
+        immediate; a runtime ``i32`` scalar is read from a register, which is
+        the case where the count is only known at run time, such as a
+        per-expert tile count in a MoE kernel.
+    :return: ``None``.
+    :rtype: None
+
+    .. note::
+        Every participating block must be co-resident. A spinning consumer
+        occupies its core, so producers that have not been scheduled yet never
+        will be, and the kernel deadlocks. Launch with a grid that fits the
+        physical core count.
+    """
+    _semantic.builder.create_tla_pbarrier_wait(barriers.handle, _pbarrier_index(index, _semantic),
+                                               _pbarrier_threshold(threshold, _semantic))
+
+
+@builtin
+def pbarrier_try_wait(barriers, index, threshold, _semantic=None):
+    """Probe a counting barrier once, without blocking.
+
+    Lets a scheduler take other work instead of occupying a core on a barrier
+    that is not ready, which is what a work-stealing loop over several
+    barriers needs.
+
+    :param barriers: Base of the counter array, as for :func:`pbarrier_arrive`.
+    :param index: Barrier to probe, a constant or a runtime scalar integer.
+    :param threshold: Expected arrivals, compile-time ``int`` or runtime
+        ``i32`` scalar.
+    :return: Whether the barrier has reached its threshold.
+    :rtype: triton.language.tensor of int1
+    """
+    return tensor(
+        _semantic.builder.create_tla_pbarrier_try_wait(barriers.handle, _pbarrier_index(index, _semantic),
+                                                       _pbarrier_threshold(threshold, _semantic)), int1)

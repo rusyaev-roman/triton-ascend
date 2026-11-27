@@ -119,6 +119,79 @@ Value predicateByteView(TLABuilder &self, Value ptr, Value byteOffset) {
   return self.create<memref::ViewOp>(bitsTy, ptr, byteOffset, ValueRange{});
 }
 
+// PBarrier: counting barrier in Global Memory.
+//
+// A pbarrier holds one i32 counter per 64-byte cache line. The stride is a
+// hard requirement, not tuning: packing counters more densely makes
+// neighbouring cores' cache-line writebacks discard each other's updates.
+//
+// The Python API takes a plain pointer so callers do not have to build a
+// strided descriptor by hand; the strided view is materialized here, which
+// also keeps the layout visible in the IR for the op verifier to check.
+constexpr int64_t kPBarrierStrideI32 = 16;
+
+Value pbarrierArrayView(TLABuilder &self, Value ptr) {
+  auto &b = self.getBuilder();
+  auto ty = dyn_cast<MemRefType>(ptr.getType());
+  if (!ty || ty.getRank() != 1 || !ty.getElementType().isInteger(32))
+    throw std::invalid_argument(
+        "pbarrier needs a 1-D i32 buffer in global memory, such as "
+        "tla.view(ptr, (n,), strides=(tla.sync.PBARRIER_STRIDE,), "
+        "offsets=(0,)); the counter must be i32 because a 64-bit atomic is "
+        "decomposed into a lock-protected critical section");
+
+  // Already one counter per cache line: nothing to do. This is the spelling
+  // the docs recommend, because it keeps the layout visible in the kernel.
+  if (auto strided = dyn_cast<StridedLayoutAttr>(ty.getLayout())) {
+    auto strides = strided.getStrides();
+    if (strides.size() == 1 && strides[0] == kPBarrierStrideI32)
+      return ptr;
+  }
+
+  // Otherwise re-stride a contiguous view, so that callers who pass a plain
+  // i32 buffer still get barriers on separate cache lines rather than silently
+  // sharing one.
+  auto stridedTy =
+      MemRefType::get({ShapedType::kDynamic}, b.getI32Type(),
+                      StridedLayoutAttr::get(b.getContext(), /*offset=*/0,
+                                             {kPBarrierStrideI32}),
+                      ty.getMemorySpace());
+  auto metadata = self.create<memref::ExtractStridedMetadataOp>(ptr);
+  return self.create<memref::ReinterpretCastOp>(
+      stridedTy, ptr, b.getIndexAttr(0),
+      ArrayRef<OpFoldResult>{metadata.getSizes().front()},
+      ArrayRef<OpFoldResult>{b.getIndexAttr(kPBarrierStrideI32)});
+}
+
+// Threshold: a compile-time int stays an attribute so it folds to an
+// immediate; a runtime scalar is forwarded as an i32 value.
+std::pair<IntegerAttr, Value> getPBarrierThreshold(TLABuilder &self,
+                                                   const py::object &value) {
+  auto &b = self.getBuilder();
+  if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value)) {
+    auto threshold = value.cast<int64_t>();
+    if (threshold <= 0)
+      throw std::invalid_argument(
+          "pbarrier threshold must be positive; zero would release every "
+          "waiter immediately");
+    return {b.getI32IntegerAttr(threshold), Value{}};
+  }
+  auto v = value.cast<Value>();
+  if (!v.getType().isInteger(32))
+    throw std::invalid_argument("pbarrier threshold must be an i32 scalar");
+  return {IntegerAttr{}, v};
+}
+
+Value pbarrierIndex(TLABuilder &self, const py::object &value) {
+  auto &b = self.getBuilder();
+  if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value))
+    return self.create<arith::ConstantIndexOp>(value.cast<int64_t>());
+  auto v = value.cast<Value>();
+  if (isa<IndexType>(v.getType()))
+    return v;
+  return self.create<arith::IndexCastOp>(b.getIndexType(), v);
+}
+
 // Core type of the enclosing TLA core-mode scope, defaulting to the AIV
 // (vector) core that plain TLA kernels run on.
 hivm::TCoreType enclosingCoreType(OpBuilder &builder) {
@@ -648,6 +721,38 @@ void init_tla_builder(py::module &&m) {
             createBufferSync<hivm::RlsBufOp>(self, buf_id, pipe, nonblocking);
           },
           py::arg("buf_id"), py::arg("pipe"), py::arg("nonblocking") = false)
+      // PBarrier: counting barrier in Global Memory.
+      .def(
+          "create_tla_pbarrier_arrive",
+          [](TLABuilder &self, Value barriers, const py::object &index) {
+            self.create<hivm::PBarrierArriveOp>(
+                pbarrierArrayView(self, barriers),
+                pbarrierIndex(self, index));
+          },
+          py::arg("barriers"), py::arg("index"))
+      .def(
+          "create_tla_pbarrier_wait",
+          [](TLABuilder &self, Value barriers, const py::object &index,
+             const py::object &threshold) {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            self.create<hivm::PBarrierWaitOp>(
+                pbarrierArrayView(self, barriers),
+                pbarrierIndex(self, index), attr, value);
+          },
+          py::arg("barriers"), py::arg("index"), py::arg("threshold"))
+      .def(
+          "create_tla_pbarrier_try_wait",
+          [](TLABuilder &self, Value barriers, const py::object &index,
+             const py::object &threshold) -> Value {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            return self
+                .create<hivm::PBarrierTryWaitOp>(
+                    self.getBuilder().getI1Type(),
+                    pbarrierArrayView(self, barriers),
+                    pbarrierIndex(self, index), attr, value)
+                .getResult();
+          },
+          py::arg("barriers"), py::arg("index"), py::arg("threshold"))
       // SIMD vector-register ops (AVE dialect, ave.hir.*).
       .def(
           "create_simd_vgatherb",
